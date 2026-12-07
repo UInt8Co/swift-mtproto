@@ -9,6 +9,7 @@ let package = Package(
   products: [
     .library(name: "MTProtoUtils", targets: ["MTProtoUtils"]),
     .library(name: "TLCoding", targets: ["TLCoding"]),
+    .library(name: "TLJSON", targets: ["TLJSON"]),
     .library(name: "MTProtoCrypto", targets: ["MTProtoCrypto"]),
     .library(name: "MTProtoBaseSchema", targets: ["MTProtoBaseSchema"]),
     .library(name: "MTProtoPagination", targets: ["MTProtoPagination"]),
@@ -40,6 +41,15 @@ let package = Package(
     .testTarget(
       name: "TLCodingTests",
       dependencies: ["TLCoding", "MTProtoUtils"]
+    ),
+    .target(
+      name: "TLJSON",
+      dependencies: ["TLCoding"],
+      swiftSettings: [.strictMemorySafety()]
+    ),
+    .testTarget(
+      name: "TLJSONTests",
+      dependencies: ["TLJSON", "TLCoding"]
     ),
     // The TL → Swift code generator. Emits the schema types and, with
     // `--mode client`, the async RPC client.
