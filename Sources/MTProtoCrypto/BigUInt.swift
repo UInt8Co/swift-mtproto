@@ -8,8 +8,9 @@
 /// MTProto handshake: raw RSA (modular exponentiation) and the Diffie–Hellman
 /// exchange (`g^b mod p`, `g_a^b mod p`).
 ///
-/// Not a general-purpose or constant-time bignum. Limbs are little-endian base
-/// 2³², normalized, so `0` is the empty array.
+/// Not a general-purpose bignum, and only ``power(_:modulus:)`` takes care not to
+/// leak its operands through timing. Limbs are little-endian base 2³², normalized,
+/// so `0` is the empty array.
 public struct BigUInt: Sendable, Equatable, Comparable {
   /// Base-2³² limbs, least-significant first, normalized (no trailing zeros).
   @usableFromInline var words: [UInt32]
@@ -325,10 +326,22 @@ public struct BigUInt: Sendable, Equatable, Comparable {
 
   // MARK: - Modular exponentiation
 
-  /// `self^exponent mod modulus`, by left-to-right square-and-multiply.
+  /// `self^exponent mod modulus`.
+  ///
+  /// The exponent is often a secret, and the base chosen by whoever times the answer.
+  /// For an odd modulus — every RSA modulus and Diffie–Hellman prime — the operations
+  /// and memory accesses therefore depend only on the operands' limb counts; see
+  /// ``Montgomery``. Reducing a base that is not below the modulus is not covered.
   public func power(_ exponent: BigUInt, modulus: BigUInt) -> BigUInt {
     precondition(!modulus.isZero, "modular exponentiation with zero modulus")
     if modulus == BigUInt(1) { return BigUInt() }
+    guard modulus.words[0] & 1 == 1 else { return powerByDivision(exponent, modulus: modulus) }
+    return Montgomery(modulus: modulus).power(self < modulus ? self : self % modulus, exponent)
+  }
+
+  /// Left-to-right square-and-multiply with a division after every product: any modulus
+  /// above 1, slowly, and with timing that reveals the operands.
+  func powerByDivision(_ exponent: BigUInt, modulus: BigUInt) -> BigUInt {
     var result = BigUInt(1)
     let base = self % modulus
     // Iterate exponent bits from most- to least-significant.

@@ -1,4 +1,5 @@
 import Crypto
+import CryptoExtras
 
 #if canImport(FoundationEssentials)
   import FoundationEssentials
@@ -11,7 +12,9 @@ import Crypto
 ///
 /// MTProto uses no standard padding here: the payload is raised to the public
 /// exponent modulo `n`, and recovered by a plain modular exponentiation with `d`.
-/// swift-crypto only exposes OAEP, so the raw operation runs on ``BigUInt``.
+/// The private operation must not leak `d`, a long-lived key: the handshake runs it on
+/// blocks an unauthenticated peer chooses, and the peer can time the reply. It
+/// therefore runs in BoringSSL, blinded and in constant time.
 ///
 /// Clients differ in which of the two layouts they use, so both
 /// ``recoverPlaintextBlock(_:)`` ("old") and ``recoverDataFromRSAPad(_:)``
@@ -25,12 +28,16 @@ public struct RSAPrivateKey: Sendable {
   public let privateExponent: BigUInt
   /// Size of the modulus in bytes (256 for a 2048-bit key).
   public let modulusByteCount: Int
+  /// The key in BoringSSL's form; nil for one it cannot represent: below 2048 bits, or
+  /// with a `d` that does not invert `e`.
+  let boringSSL: _RSA.BlindSigning.PrivateKey<SHA384>?
 
   public init(modulus: BigUInt, publicExponent: BigUInt, privateExponent: BigUInt) {
     self.modulus = modulus
     self.publicExponent = publicExponent
     self.privateExponent = privateExponent
     self.modulusByteCount = (modulus.bitWidth + 7) / 8
+    self.boringSSL = Self.boringSSLKey(n: modulus, e: publicExponent, d: privateExponent)
   }
 
   /// Builds a key from big-endian byte representations of `n`, `e`, `d`.
@@ -116,12 +123,55 @@ public struct RSAPrivateKey: Sendable {
 
   // MARK: - Raw RSA
 
+  /// `n`, `e` and `d` do not hold the primes BoringSSL's key needs, but determine them:
+  /// `d·e - 1` is a multiple of the order of every unit, so halving that exponent finds
+  /// a square root of 1 other than ±1, which shares one prime with `n`. Runs once per
+  /// key, on nothing a peer supplies.
+  private static func boringSSLKey(
+    n: BigUInt, e: BigUInt, d: BigUInt
+  ) -> _RSA.BlindSigning.PrivateKey<SHA384>? {
+    let one = BigUInt(1)
+    let two = BigUInt(2)
+    guard n.bitWidth >= 2048, n.words[0] & 1 == 1, d < n, d > one, e > one, e < n else { return nil }
+    var odd = d * e - one
+    var halvings = 0
+    while !odd.isZero, odd.words[0] & 1 == 0 {
+      odd = odd / two
+      halvings += 1
+    }
+    // At least half of all bases find a prime.
+    for base in 2..<UInt32(66) {
+      var root = BigUInt(base).power(odd, modulus: n)
+      for _ in 0..<halvings where root != one && root != n - one {
+        let square = (root * root) % n
+        if square == one {
+          var (p, rest) = (n, root - one)
+          while !rest.isZero { (p, rest) = (rest, p % rest) }
+          let q = n / p
+          guard p * q == n else { return nil }
+          return try? _RSA.BlindSigning.PrivateKey(
+            n: n.bigEndianBytes(), e: e.bigEndianBytes(), d: d.bigEndianBytes(),
+            p: max(p, q).bigEndianBytes(), q: min(p, q).bigEndianBytes(),
+            parameters: .RSABSSA_SHA384_PSS_Randomized)
+        }
+        root = square
+      }
+    }
+    return nil
+  }
+
   /// Raw RSA private-key operation: `ciphertext^d mod n`, returning the
   /// `modulusByteCount`-byte big-endian result.
   /// This is a low-level operation; validate untrusted ciphertext first, or use
   /// the MTProto recovery methods, which enforce its 2048-bit block bounds.
   public func rawDecrypt(_ ciphertext: Data) -> Data {
     let c = BigUInt(bigEndianBytes: ciphertext)
+    // A blind signature is the raw operation: `RSA_sign_raw` without padding, checked
+    // against the public key. swift-crypto offers it under no other name.
+    if let boringSSL {
+      let block = (c < modulus ? c : c % modulus).bigEndianBytes(byteCount: modulusByteCount)
+      if let result = try? boringSSL.blindSignature(for: block) { return result.rawRepresentation }
+    }
     let m = c.power(privateExponent, modulus: modulus)
     return m.bigEndianBytes(byteCount: modulusByteCount)
   }
